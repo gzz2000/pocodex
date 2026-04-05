@@ -14,7 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
 
@@ -31,7 +31,7 @@ interface CodexInfoPlist {
   CFBundleShortVersionString?: string;
 }
 
-type CodexDesktopLayout = "macos-app" | "windows-app";
+type CodexDesktopLayout = "macos-app" | "windows-app" | "linux-app";
 
 export interface CodexBundle {
   appPath: string;
@@ -61,7 +61,8 @@ export interface CodexDesktopWorkerScript {
 interface ResolvedCodexDesktopPaths {
   appPath: string;
   appAsarPath: string;
-  cliBinaryPath: string;
+  packageJsonPath?: string;
+  cliBinaryPath?: string;
   infoPlistPath?: string;
   layout: CodexDesktopLayout;
 }
@@ -115,14 +116,23 @@ export async function loadCodexDesktopMetadata(appPath: string): Promise<CodexDe
   const infoPlist = paths.infoPlistPath
     ? (plist.parse(await readFile(paths.infoPlistPath, "utf8")) as CodexInfoPlist)
     : {};
-  const desktopPackage = JSON.parse(
-    await extractAsarText(paths.appAsarPath, "package.json"),
-  ) as CodexDesktopPackageJson;
+  const desktopPackage =
+    paths.packageJsonPath && (await pathExists(paths.packageJsonPath))
+      ? (JSON.parse(await readFile(paths.packageJsonPath, "utf8")) as CodexDesktopPackageJson)
+      : (JSON.parse(
+          await extractAppContentText(paths.appAsarPath, "package.json"),
+        ) as CodexDesktopPackageJson);
+  const cliBinaryPath =
+    paths.cliBinaryPath && (await isExecutable(paths.cliBinaryPath))
+      ? paths.cliBinaryPath
+      : paths.layout === "linux-app"
+        ? await resolveCodexCliFromPath()
+        : (paths.cliBinaryPath ?? "");
 
   return {
     appPath: paths.appPath,
     appAsarPath: paths.appAsarPath,
-    cliBinaryPath: paths.cliBinaryPath,
+    cliBinaryPath,
     layout: paths.layout,
     version: desktopPackage.version ?? infoPlist.CFBundleShortVersionString ?? "unknown",
     buildFlavor: desktopPackage.codexBuildFlavor ?? "prod",
@@ -209,27 +219,7 @@ async function ensureWebviewCache(appAsarPath: string, version: string): Promise
   const tempDirectory = await mkdtemp(join(versionCacheRoot, "webview-"));
 
   try {
-    const archiveEntries = asar.listPackage(appAsarPath, { isPack: false });
-    for (const archiveEntry of archiveEntries) {
-      if (!archiveEntry.startsWith("/webview/")) {
-        continue;
-      }
-
-      const relativePath = archiveEntry.slice("/webview/".length);
-      if (!relativePath) {
-        continue;
-      }
-
-      const entry = asar.statFile(appAsarPath, archiveEntry.slice(1), false);
-      if ("files" in entry || "link" in entry) {
-        continue;
-      }
-
-      const destinationPath = join(tempDirectory, relativePath);
-      await mkdir(dirname(destinationPath), { recursive: true });
-      const buffer = asar.extractFile(appAsarPath, archiveEntry.slice(1));
-      await writeFile(destinationPath, buffer);
-    }
+    await extractAppDirectory(appAsarPath, "/webview/", tempDirectory);
 
     await writeFile(markerPathFor(tempDirectory), "ok");
     await promoteCacheDirectory(tempDirectory, webviewDirectory, markerPath);
@@ -264,9 +254,9 @@ async function ensureDesktopWorkerCache(appAsarPath: string, version: string): P
   const tempDirectory = await mkdtemp(join(parentDirectory, "worker-"));
 
   try {
-    const buffer = asar.extractFile(appAsarPath, ".vite/build/worker.js");
+    const buffer = await extractAppContentBuffer(appAsarPath, ".vite/build/worker.js");
     await writeFile(join(tempDirectory, "worker.js"), buffer);
-    await extractAsarDirectory(
+    await extractAppDirectory(
       appAsarPath,
       "/node_modules/tslib/",
       join(tempDirectory, "node_modules", "tslib"),
@@ -305,16 +295,30 @@ function markerPathFor(directory: string): string {
   return join(directory, ".complete");
 }
 
-async function extractAsarText(appAsarPath: string, filename: string): Promise<string> {
-  const buffer = asar.extractFile(appAsarPath, filename);
+async function extractAppContentText(appAsarPath: string, filename: string): Promise<string> {
+  const buffer = await extractAppContentBuffer(appAsarPath, filename);
   return buffer.toString("utf8");
 }
 
-async function extractAsarDirectory(
+async function extractAppContentBuffer(appAsarPath: string, filename: string): Promise<Buffer> {
+  if (await isDirectory(appAsarPath)) {
+    return readFile(join(appAsarPath, filename));
+  }
+
+  return asar.extractFile(appAsarPath, filename);
+}
+
+async function extractAppDirectory(
   appAsarPath: string,
   archivePrefix: string,
   destinationDirectory: string,
 ): Promise<void> {
+  if (await isDirectory(appAsarPath)) {
+    const sourceDirectory = join(appAsarPath, archivePrefix.slice(1));
+    await copyDirectoryContents(sourceDirectory, destinationDirectory);
+    return;
+  }
+
   const archiveEntries = asar.listPackage(appAsarPath, { isPack: false });
 
   for (const archiveEntry of archiveEntries) {
@@ -353,7 +357,8 @@ async function resolveCodexDesktopPaths(appPath: string): Promise<ResolvedCodexD
     [
       `Unable to locate a Codex desktop install from ${normalizedAppPath}.`,
       "Expected either a macOS bundle like /Applications/Codex.app",
-      "or a Windows install root like /mnt/c/Program Files/WindowsApps/OpenAI.Codex_.../app.",
+      "a Windows install root like /mnt/c/Program Files/WindowsApps/OpenAI.Codex_.../app,",
+      "or a Linux codex wrapper directory.",
     ].join(" "),
   );
 }
@@ -396,6 +401,7 @@ function buildDesktopPathCandidates(appPath: string): ResolvedCodexDesktopPaths[
 
   addCandidate(buildMacDesktopPaths(appPath));
   addCandidate(buildWindowsDesktopPaths(appPath));
+  addCandidate(buildLinuxDesktopPaths(appPath));
   return candidates;
 }
 
@@ -421,8 +427,18 @@ function buildWindowsDesktopPaths(appPath: string): ResolvedCodexDesktopPaths {
   };
 }
 
+function buildLinuxDesktopPaths(appPath: string): ResolvedCodexDesktopPaths {
+  return {
+    appPath,
+    appAsarPath: join(appPath, "resources", "app.asar"),
+    packageJsonPath: join(appPath, "resources", "app.asar.unpacked", "package.json"),
+    cliBinaryPath: join(appPath, "resources", "codex"),
+    layout: "linux-app",
+  };
+}
+
 async function isValidDesktopPathCandidate(candidate: ResolvedCodexDesktopPaths): Promise<boolean> {
-  if (!(await pathExists(candidate.appAsarPath)) || !(await pathExists(candidate.cliBinaryPath))) {
+  if (!(await pathExists(candidate.appAsarPath))) {
     return false;
   }
 
@@ -430,7 +446,23 @@ async function isValidDesktopPathCandidate(candidate: ResolvedCodexDesktopPaths)
     return false;
   }
 
-  return true;
+  if (
+    candidate.packageJsonPath &&
+    !(await pathExists(candidate.packageJsonPath)) &&
+    !(await isRegularFile(candidate.appAsarPath))
+  ) {
+    return false;
+  }
+
+  if (candidate.cliBinaryPath && (await pathExists(candidate.cliBinaryPath))) {
+    return true;
+  }
+
+  if (candidate.layout === "linux-app") {
+    return (await resolveCodexCliFromPath().catch(() => null)) !== null;
+  }
+
+  return false;
 }
 
 async function pathExists(path: string): Promise<boolean> {
@@ -515,6 +547,66 @@ async function isExecutable(path: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function isRegularFile(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function copyDirectoryContents(
+  sourceDirectory: string,
+  destinationDirectory: string,
+): Promise<void> {
+  const entries = await readdir(sourceDirectory, { withFileTypes: true });
+
+  for (const entry of entries) {
+    const sourcePath = join(sourceDirectory, entry.name);
+    const destinationPath = join(destinationDirectory, entry.name);
+    if (entry.isDirectory()) {
+      await mkdir(destinationPath, { recursive: true });
+      await copyDirectoryContents(sourcePath, destinationPath);
+      continue;
+    }
+
+    if (!entry.isFile()) {
+      continue;
+    }
+
+    await mkdir(dirname(destinationPath), { recursive: true });
+    await copyFile(sourcePath, destinationPath);
+  }
+}
+
+async function resolveCodexCliFromPath(): Promise<string> {
+  const pathValue = process.env.PATH;
+  if (!pathValue) {
+    throw new Error("Unable to locate a usable Codex CLI binary.");
+  }
+
+  const executableNames =
+    process.platform === "win32" ? ["codex.exe", "codex.cmd", "codex"] : ["codex"];
+  for (const directory of pathValue.split(delimiter).filter((entry) => entry.length > 0)) {
+    for (const executableName of executableNames) {
+      const candidate = join(directory, executableName);
+      if (await isExecutable(candidate)) {
+        return candidate;
+      }
+    }
+  }
+
+  throw new Error("Unable to locate a usable Codex CLI binary.");
 }
 
 async function promoteCacheDirectory(

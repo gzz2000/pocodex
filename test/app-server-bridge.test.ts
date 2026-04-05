@@ -5,17 +5,18 @@ import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { IPty } from "node-pty";
 
 vi.mock("node:child_process", async () => {
   const actual = await vi.importActual<typeof import("node:child_process")>("node:child_process");
   return {
     ...actual,
-    spawn: vi.fn(),
+    spawn: vi.fn<typeof actual.spawn>(),
   };
 });
 
 vi.mock("node-pty", () => ({
-  spawn: vi.fn(),
+  spawn: vi.fn<() => IPty>(),
 }));
 
 let mockLocalThreadListData: unknown[] = [];

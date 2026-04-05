@@ -4,7 +4,7 @@
 
 Requirements:
 
-- macOS with a local Codex install, usually `/Applications/Codex.app`, or WSL with the Windows Codex install available under `C:\Program Files\WindowsApps\OpenAI.Codex_...\app`
+- macOS with a local Codex install, usually `/Applications/Codex.app`; WSL with the Windows Codex install available under `C:\Program Files\WindowsApps\OpenAI.Codex_...\app`; or Linux with a Codex wrapper directory that exposes `resources/app.asar` plus a preinstalled `codex` CLI
 - Node.js 24 or newer
 - pnpm
 
@@ -34,6 +34,8 @@ node dist/cli.js
 ```
 
 If you are running from WSL, `pnpm run dev -- --app 'C:\Program Files\WindowsApps\OpenAI.Codex_...\app'` works, and so does the equivalent `/mnt/c/...` path.
+
+If you are running on Linux with the wrapper layout, `pnpm run dev -- --app ~/misc/codex-desktop-linux/codex-app` works as long as `codex` is already on `PATH`.
 
 ## Useful Commands
 
@@ -68,7 +70,7 @@ Then edit `src/pocodex.css`. Pocodex watches that file and notifies the active b
 
 ### 1. Load the shipped Codex bundle
 
-Pocodex resolves either the macOS `Codex.app` bundle layout or the Windows Store `.../app/resources` layout, extracts the `/webview` files from `app.asar` into `~/.cache/pocodex/<version>`, and serves those real web assets instead of a locally rebuilt frontend.
+Pocodex resolves the macOS `Codex.app` bundle layout, the Windows Store `.../app/resources` layout, or a Linux wrapper directory. It extracts the `/webview` files from `app.asar` into `~/.cache/pocodex/<version>`, or copies them from a directory-backed `resources/app.asar` wrapper, and serves those real web assets instead of a locally rebuilt frontend.
 
 ### 2. Patch the webview entry HTML
 
@@ -88,7 +90,7 @@ codex app-server --listen stdio://
 
 It then initializes a JSON-RPC/MCP session over stdio and uses that process as the host runtime behind the browser session.
 
-On WSL, the bundled Linux `resources/codex` binary is copied into Pocodex's cache first so it can be executed outside the read-only WindowsApps mount.
+On WSL, the bundled Linux `resources/codex` binary is copied into Pocodex's cache first so it can be executed outside the read-only WindowsApps mount. On Linux wrappers that do not bundle `resources/codex`, Pocodex falls back to the preinstalled `codex` binary from `PATH`.
 
 ### 4. Serve a browser-facing bridge
 

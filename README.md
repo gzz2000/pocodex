@@ -24,7 +24,7 @@ Pocodex now publishes a web manifest and service worker, so on supported browser
 
 ## Requirements
 
-- macOS with a local Codex install, usually `/Applications/Codex.app`, or WSL with the Windows Codex install available under `C:\Program Files\WindowsApps\OpenAI.Codex_...\app`
+- macOS with a local Codex install, usually `/Applications/Codex.app`; WSL with the Windows Codex install available under `C:\Program Files\WindowsApps\OpenAI.Codex_...\app`; or Linux with a Codex wrapper directory that exposes `resources/app.asar` plus a preinstalled `codex` CLI
 - Node.js 24 or newer
 
 ## Common Usage
@@ -52,7 +52,7 @@ pocodex [--token <secret>] [--app <path>] [--listen 127.0.0.1:8787] [--dev]
 ### Flags
 
 - `--token` optional session secret used to authorize the browser session
-- `--app` path to the Codex desktop install root. On macOS this is usually `/Applications/Codex.app`. When running in WSL you can pass either `/mnt/c/Program Files/WindowsApps/OpenAI.Codex_.../app` or the original `C:\Program Files\WindowsApps\OpenAI.Codex_...\app` path.
+- `--app` path to the Codex desktop install root. On macOS this is usually `/Applications/Codex.app`. On Linux this can be a wrapper directory such as `~/misc/codex-desktop-linux/codex-app`. When running in WSL you can pass either `/mnt/c/Program Files/WindowsApps/OpenAI.Codex_.../app` or the original `C:\Program Files\WindowsApps\OpenAI.Codex_...\app` path.
 - `--listen` host and port to bind, for example `127.0.0.1:8787` or `0.0.0.0:8787`
 - `--dev` watches `src/pocodex.css` and pushes live CSS reload events to the connected browser
 
@@ -77,7 +77,7 @@ Before serving `index.html`, Pocodex injects:
 
 ### 3. Reuse Codex's bundled app server
 
-Pocodex starts the app server shipped inside the desktop install:
+Pocodex starts the app server shipped inside the desktop install, or on Linux uses the preinstalled `codex` CLI when the wrapper does not bundle one:
 
 ```text
 codex app-server --listen stdio://
