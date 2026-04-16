@@ -204,6 +204,41 @@ describe("codex-bundle", () => {
     expect(bundle.faviconHref).toBe("./assets/app-linux.png");
   });
 
+  it("prefers packed app.asar metadata over unpacked Linux metadata", async () => {
+    const appPath = await createPackedLinuxInstallLayout();
+    const cliDirectory = await mkdtemp(join(tmpdir(), "pocodex-cli-"));
+    tempDirs.push(cliDirectory);
+    const cliPath = join(cliDirectory, "codex");
+    await writeFile(cliPath, "#!/bin/sh\nexit 0\n", "utf8");
+    await chmod(cliPath, 0o755);
+    process.env.PATH = `${cliDirectory}:${originalPath ?? ""}`;
+
+    asarMock.extractFile.mockImplementation((_appAsarPath, filename) => {
+      if (filename === "package.json") {
+        return Buffer.from(
+          JSON.stringify({
+            version: "26.400.9999.0",
+            codexBuildFlavor: "prod",
+            codexBuildNumber: "9999",
+          }),
+          "utf8",
+        );
+      }
+
+      throw new Error(`Unexpected asar extract for ${filename}`);
+    });
+
+    await expect(loadCodexDesktopMetadata(appPath)).resolves.toEqual({
+      appPath,
+      appAsarPath: join(appPath, "resources", "app.asar"),
+      cliBinaryPath: cliPath,
+      layout: "linux-app",
+      version: "26.400.9999.0",
+      buildFlavor: "prod",
+      buildNumber: "9999",
+    });
+  });
+
   async function createWindowsInstallLayout(): Promise<string> {
     const rootDirectory = await mkdtemp(join(tmpdir(), "pocodex-codex-app-"));
     tempDirs.push(rootDirectory);
@@ -241,6 +276,27 @@ describe("codex-bundle", () => {
     await writeFile(join(unpackedDirectory, "webview", "index.html"), "<html>linux codex</html>");
     await writeFile(join(unpackedDirectory, "webview", "assets", "app-linux.png"), "png");
     await symlink("app.asar.unpacked", join(resourcesDirectory, "app.asar"));
+    return appPath;
+  }
+
+  async function createPackedLinuxInstallLayout(): Promise<string> {
+    const rootDirectory = await mkdtemp(join(tmpdir(), "pocodex-linux-codex-packed-app-"));
+    tempDirs.push(rootDirectory);
+
+    const appPath = join(rootDirectory, "codex-app");
+    const resourcesDirectory = join(appPath, "resources");
+    const unpackedDirectory = join(resourcesDirectory, "app.asar.unpacked");
+    await mkdir(unpackedDirectory, { recursive: true });
+    await mkdir(resourcesDirectory, { recursive: true });
+    await writeFile(
+      join(unpackedDirectory, "package.json"),
+      JSON.stringify({
+        version: "26.318.11754",
+        codexBuildFlavor: "prod",
+        codexBuildNumber: "1100",
+      }),
+    );
+    await writeFile(join(resourcesDirectory, "app.asar"), "packed asar placeholder", "utf8");
     return appPath;
   }
 });

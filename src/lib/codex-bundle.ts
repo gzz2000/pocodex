@@ -116,12 +116,7 @@ export async function loadCodexDesktopMetadata(appPath: string): Promise<CodexDe
   const infoPlist = paths.infoPlistPath
     ? (plist.parse(await readFile(paths.infoPlistPath, "utf8")) as CodexInfoPlist)
     : {};
-  const desktopPackage =
-    paths.packageJsonPath && (await pathExists(paths.packageJsonPath))
-      ? (JSON.parse(await readFile(paths.packageJsonPath, "utf8")) as CodexDesktopPackageJson)
-      : (JSON.parse(
-          await extractAppContentText(paths.appAsarPath, "package.json"),
-        ) as CodexDesktopPackageJson);
+  const desktopPackage = await loadDesktopPackageJson(paths);
   const cliBinaryPath =
     paths.cliBinaryPath && (await isExecutable(paths.cliBinaryPath))
       ? paths.cliBinaryPath
@@ -293,6 +288,20 @@ function cacheRootForVersion(version: string): string {
 
 function markerPathFor(directory: string): string {
   return join(directory, ".complete");
+}
+
+async function loadDesktopPackageJson(
+  paths: ResolvedCodexDesktopPaths,
+): Promise<CodexDesktopPackageJson> {
+  if (await isRegularFile(paths.appAsarPath)) {
+    return JSON.parse(await extractAppContentText(paths.appAsarPath, "package.json"));
+  }
+
+  if (paths.packageJsonPath && (await pathExists(paths.packageJsonPath))) {
+    return JSON.parse(await readFile(paths.packageJsonPath, "utf8"));
+  }
+
+  return JSON.parse(await extractAppContentText(paths.appAsarPath, "package.json"));
 }
 
 async function extractAppContentText(appAsarPath: string, filename: string): Promise<string> {

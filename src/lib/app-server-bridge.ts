@@ -266,6 +266,7 @@ export class AppServerBridge extends EventEmitter implements HostBridge {
   private nextRequestId = 0;
   private isClosing = false;
   private isInitialized = false;
+  private childExited = false;
   private connectionState: "connecting" | "connected" | "disconnected" = "connecting";
 
   override on(event: "bridge_message", listener: (message: unknown) => void): this;
@@ -342,14 +343,30 @@ export class AppServerBridge extends EventEmitter implements HostBridge {
       });
     });
 
-    if (!this.child.killed) {
-      this.child.kill();
-    }
+    if (!this.childExited) {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        let timer: NodeJS.Timeout | undefined;
+        const settle = () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          if (timer) {
+            clearTimeout(timer);
+          }
+          this.child.off("exit", settle);
+          resolve();
+        };
 
-    await new Promise<void>((resolve) => {
-      this.child.once("exit", () => resolve());
-      setTimeout(() => resolve(), 1_000);
-    });
+        this.child.once("exit", settle);
+        timer = setTimeout(settle, 1_000);
+
+        if (!this.child.killed) {
+          this.child.kill();
+        }
+      });
+    }
 
     await this.persistedAtomWritePromise.catch(() => undefined);
   }
@@ -530,6 +547,107 @@ export class AppServerBridge extends EventEmitter implements HostBridge {
     });
   }
 
+  private async sendGitWorkerRequest(
+    method: string,
+    params: unknown,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const requestId = randomUUID();
+
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        this.off("worker_message", onWorkerMessage);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const settle = (callback: () => void) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        callback();
+      };
+      const onWorkerMessage = (workerName: string, message: unknown) => {
+        if (workerName !== "git" || !isJsonRecord(message) || message.type !== "worker-response") {
+          return;
+        }
+
+        const response = isJsonRecord(message.response) ? message.response : null;
+        if (
+          !response ||
+          (typeof response.id !== "string" && typeof response.id !== "number") ||
+          String(response.id) !== requestId ||
+          response.method !== method
+        ) {
+          return;
+        }
+
+        const result = isJsonRecord(response.result) ? response.result : null;
+        if (!result || result.type !== "ok") {
+          const workerError = result && isJsonRecord(result.error) ? result.error : null;
+          settle(() => {
+            reject(
+              new Error(
+                typeof workerError?.message === "string" && workerError.message.trim().length > 0
+                  ? workerError.message
+                  : `Git worker request "${method}" failed.`,
+              ),
+            );
+          });
+          return;
+        }
+
+        settle(() => {
+          resolve(result.value);
+        });
+      };
+
+      const onAbort = () => {
+        const error = new Error(`Git worker request "${method}" was aborted.`);
+        error.name = "AbortError";
+        void this.gitWorkerBridge
+          .send({
+            type: "worker-request-cancel",
+            workerId: "git",
+            id: requestId,
+          })
+          .catch(() => {});
+        settle(() => {
+          reject(error);
+        });
+      };
+
+      if (signal?.aborted) {
+        const error = new Error(`Git worker request "${method}" was aborted.`);
+        error.name = "AbortError";
+        settle(() => {
+          reject(error);
+        });
+        return;
+      }
+
+      this.on("worker_message", onWorkerMessage);
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      this.gitWorkerBridge
+        .send({
+          type: "worker-request",
+          workerId: "git",
+          request: {
+            id: requestId,
+            method,
+            params,
+          },
+        })
+        .catch((error) => {
+          settle(() => {
+            reject(error);
+          });
+        });
+    });
+  }
+
   async subscribeWorker(workerName: string): Promise<void> {
     if (workerName === "git") {
       await this.gitWorkerBridge.subscribe();
@@ -607,6 +725,7 @@ export class AppServerBridge extends EventEmitter implements HostBridge {
     });
 
     this.child.once("exit", (code, signal) => {
+      this.childExited = true;
       this.connectionState = "disconnected";
       this.rejectPendingRequests(
         new Error(
@@ -1234,6 +1353,9 @@ export class AppServerBridge extends EventEmitter implements HostBridge {
       if (message.url === "vscode://codex/ipc-request") {
         const payload = parseJsonBody(message.body);
         const result = await this.handleIpcRequest(payload);
+        if (controller.signal.aborted) {
+          return;
+        }
         this.emitFetchSuccess(message.requestId, result);
         return;
       }
@@ -1244,13 +1366,20 @@ export class AppServerBridge extends EventEmitter implements HostBridge {
           message.url,
           typeof message.method === "string" ? message.method : "GET",
           body,
+          controller.signal,
         );
+        if (controller.signal.aborted) {
+          return;
+        }
         if (handled) {
-          if (message.url === "vscode://codex/ide-context") {
+          if (handled.status < 200 || handled.status >= 300) {
             this.emitFetchError(
               message.requestId,
               handled.status,
-              "IDE context is unavailable in Pocodex.",
+              readFetchErrorMessage(
+                handled.body,
+                `Codex host fetch failed for ${new URL(message.url).pathname}.`,
+              ),
             );
             return;
           }
@@ -1273,6 +1402,9 @@ export class AppServerBridge extends EventEmitter implements HostBridge {
           body: message.body,
           signal: controller.signal,
         });
+        if (controller.signal.aborted) {
+          return;
+        }
         if (handled) {
           this.emitFetchSuccess(message.requestId, handled.body, handled.status, handled.headers);
           return;
@@ -1285,6 +1417,9 @@ export class AppServerBridge extends EventEmitter implements HostBridge {
           signal: controller.signal,
         });
         const handledResponse = await readRemoteFetchResponse(response);
+        if (controller.signal.aborted) {
+          return;
+        }
 
         this.emit("bridge_message", {
           type: "fetch-response",
@@ -1304,6 +1439,9 @@ export class AppServerBridge extends EventEmitter implements HostBridge {
         signal: controller.signal,
       });
       const handledResponse = await readRemoteFetchResponse(response);
+      if (controller.signal.aborted) {
+        return;
+      }
 
       this.emit("bridge_message", {
         type: "fetch-response",
@@ -1314,6 +1452,9 @@ export class AppServerBridge extends EventEmitter implements HostBridge {
         bodyJsonString: JSON.stringify(handledResponse.body),
       });
     } catch (error) {
+      if (controller.signal.aborted) {
+        return;
+      }
       const normalized = normalizeError(error);
       this.emitFetchError(message.requestId, 500, normalized.message);
     } finally {
@@ -1466,10 +1607,25 @@ export class AppServerBridge extends EventEmitter implements HostBridge {
     rawUrl: string,
     method: string,
     body: unknown,
+    signal: AbortSignal,
   ): Promise<{ status: number; body: unknown } | null> {
     const url = new URL(rawUrl);
     const path = url.pathname.replace(/^\/+/, "");
     switch (path) {
+      case "apply-patch":
+        try {
+          return {
+            status: 200,
+            body: await this.sendGitWorkerRequest("apply-patch", body, signal),
+          };
+        } catch (error) {
+          return {
+            status: 500,
+            body: {
+              error: normalizeError(error).message,
+            },
+          };
+        }
       case "get-global-state":
         return {
           status: 200,
@@ -1603,6 +1759,8 @@ export class AppServerBridge extends EventEmitter implements HostBridge {
           status: 200,
           body: await this.writeCodexAgentsMarkdown(body),
         };
+      case "read-file":
+        return await this.readCodexFile(body);
       case "list-automations":
         return {
           status: 200,
@@ -2158,6 +2316,70 @@ export class AppServerBridge extends EventEmitter implements HostBridge {
     return {
       path,
     };
+  }
+
+  private async readCodexFile(body: unknown): Promise<RelativeFetchResponse> {
+    const path = readCodexFilePath(body);
+    if (!path) {
+      return {
+        status: 400,
+        body: {
+          error: "File path is required.",
+        },
+      };
+    }
+
+    let resolvedPath: string;
+    try {
+      resolvedPath = normalizeCodexReadFilePath(path);
+    } catch (error) {
+      return {
+        status: 400,
+        body: {
+          error: normalizeError(error).message,
+        },
+      };
+    }
+
+    try {
+      const stats = await stat(resolvedPath);
+      if (!stats.isFile()) {
+        return {
+          status: 400,
+          body: {
+            error: "File path must point to a file.",
+          },
+        };
+      }
+
+      return {
+        status: 200,
+        body: {
+          path: resolvedPath,
+          contents: await readFile(resolvedPath, "utf8"),
+        },
+      };
+    } catch (error) {
+      if (isFileNotFoundError(error)) {
+        return {
+          status: 404,
+          body: {
+            error: "File not found.",
+          },
+        };
+      }
+
+      if (isPermissionDeniedError(error)) {
+        return {
+          status: 403,
+          body: {
+            error: "File is not readable.",
+          },
+        };
+      }
+
+      throw error;
+    }
   }
 
   private readDeveloperInstructions(body: unknown): string | null {
@@ -3603,6 +3825,11 @@ function readCodexAgentsMarkdownContents(body: unknown): string | null {
   return params.contents;
 }
 
+function readCodexFilePath(body: unknown): string | null {
+  const params = readCodexFetchParams(body);
+  return isJsonRecord(params) && typeof params.path === "string" ? params.path : null;
+}
+
 function readLocalEnvironmentWorkspaceRoot(body: unknown): string | null {
   const params = readCodexFetchParams(body);
   return isJsonRecord(params) && typeof params.workspaceRoot === "string"
@@ -3630,6 +3857,42 @@ function readCodexFetchParams(body: unknown): unknown {
 
 function isFileNotFoundError(error: unknown): boolean {
   return isJsonRecord(error) && error.code === "ENOENT";
+}
+
+function isPermissionDeniedError(error: unknown): boolean {
+  return isJsonRecord(error) && error.code === "EACCES";
+}
+
+function normalizeCodexReadFilePath(path: string): string {
+  const trimmedPath = path.trim();
+  if (trimmedPath.length === 0) {
+    throw new Error("File path is required.");
+  }
+
+  const expandedPath = expandWorkspaceRootPickerHome(trimmedPath);
+  if (!isAbsolute(expandedPath)) {
+    throw new Error("File path must be absolute.");
+  }
+
+  return resolve(expandedPath);
+}
+
+function readFetchErrorMessage(body: unknown, fallback: string): string {
+  if (typeof body === "string" && body.trim().length > 0) {
+    return body;
+  }
+
+  if (isJsonRecord(body)) {
+    if (typeof body.error === "string" && body.error.trim().length > 0) {
+      return body.error;
+    }
+
+    if (typeof body.message === "string" && body.message.trim().length > 0) {
+      return body.message;
+    }
+  }
+
+  return fallback;
 }
 
 function uniqueStrings(values: unknown[]): string[] {
